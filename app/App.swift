@@ -14,6 +14,7 @@ struct ProviderSwitcherApp: App {
     var body: some Scene {
         WindowGroup {ContentView()}
             .defaultSize(width:940,height:700)
+            .commands { UpdateCommands() }
     }
 }
 #endif

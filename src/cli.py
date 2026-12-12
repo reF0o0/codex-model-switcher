@@ -5,7 +5,8 @@ sys.dont_write_bytecode = True
 from switcher.core import Switcher
 from switcher.permissions import check_permissions, require_permissions, PermissionCheckError
 
-PAYLOAD_COMMANDS=['preview-switch','switch','restore','recover-database','settings','save-key','bridge','diagnose','ignore-attention','repair-formats','repair-deepseek','web-search']
+UPDATE_COMMANDS = ['check-update', 'install-update']
+PAYLOAD_COMMANDS=UPDATE_COMMANDS + ['preview-switch','switch','restore','recover-database','settings','save-key','bridge','diagnose','ignore-attention','repair-formats','repair-deepseek','web-search']
 
 
 def payload():
@@ -27,9 +28,18 @@ def require(data,name,what):
 def main():
     p=argparse.ArgumentParser()
     p.add_argument('--home')
-    p.add_argument('command',choices=['quick-permissions','preview-switch','permissions','recovery-status','diagnose','status','startup','live-status','switch','backup','restore','recover-database','cleanup','settings','save-key','bridge','ignore-attention','clear-attention-ignores','repair','repair-formats','repair-deepseek','web-search'])
+    p.add_argument('command',choices=UPDATE_COMMANDS + ['quick-permissions','preview-switch','permissions','recovery-status','diagnose','status','startup','live-status','switch','backup','restore','recover-database','cleanup','settings','save-key','bridge','ignore-attention','clear-attention-ignores','repair','repair-formats','repair-deepseek','web-search'])
     args=p.parse_args()
     data=payload() if args.command in PAYLOAD_COMMANDS else {}
+    if args.command in UPDATE_COMMANDS:
+        from switcher.updates import check_update, install_update
+        current = require(data, 'current', '本机版本')
+        if args.command == 'check-update':
+            result = check_update(current)
+        else:
+            result = install_update(Switcher(), require(data, 'version', '目标版本'), current)
+        print(json.dumps({'ok': True, 'result': result}, ensure_ascii=False))
+        return
     # Permission reporting must work even when Switcher cannot create its data directory.
     if args.command in ('permissions','quick-permissions'):
         print(json.dumps({'ok':True,'result':check_permissions(args.home,full=args.command=='permissions')},ensure_ascii=False))

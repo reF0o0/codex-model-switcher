@@ -13,6 +13,8 @@ final class AppModel: ObservableObject {
     @Published var liveError: String?
     @Published var refreshInFlight = false
     @Published var busy = false
+    @Published var showUpdates = false
+    @Published var updateState = SoftwareUpdateState.idle
     @Published var notice = "先查看当前状态，再选择切换目标。"
     @Published var error: String?
     @Published var fileAccess: FileAccessReport?
@@ -58,17 +60,12 @@ final class AppModel: ObservableObject {
     var liveGeneration = 0
     private var accessURLs: [URL] = []
     private let grants = DirectoryGrantStore(defaults:.standard)
+    private var catalogDates: [Date?] = []
     var choices: [String:[String]] {
-        guard let options = live?.model_options else {
-            return ["openai":["gpt-6.2-sol","gpt-6.2-astra","gpt-6.1-terra","gpt-6.1-sol",
-                              "gpt-6-astra","gpt-6-sol","gpt-6-luna","gpt-5.6-sol","gpt-5.6-terra","gpt-5.6-luna"],
-                    "deepseek":["deepseek-flash","deepseek-v4-pro"]]
-        }
-        return options.mapValues {$0.map(\.slug)}
+        live?.model_options?.mapValues { $0.map(\.slug) } ?? [:]
     }
     var effortChoices: [String] {
-        live?.model_options?[provider]?.first {$0.slug == model}?.efforts ??
-            (provider == "openai" ? ["low","medium","high"] : ["low","high"])
+        live?.model_options?[provider]?.first { $0.slug == model }?.efforts ?? []
     }
     func normalizeTarget() {
         if !(choices[provider] ?? []).contains(model) {model = choices[provider]?.first ?? ""}
@@ -212,6 +209,18 @@ final class AppModel: ObservableObject {
         }
     }
 
+    func refreshCatalogIfNeeded(in directory: URL, force: Bool = false) {
+        guard !isPreview, loaded, !busy, !checkingAccess, !refreshInFlight,
+              !preparingSwitch, !confirmSwitch else { return }
+        let dates = ["models_cache.json", "models.json"].map { name in
+            try? directory.appendingPathComponent(name)
+                .resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+        }
+        guard force || dates != catalogDates else { return }
+        catalogDates = dates
+        refreshLiveStatus()
+    }
+
     func refreshLiveStatus() {
         if isPreview {return}
         guard loaded && !busy && !refreshInFlight else {return}
@@ -340,9 +349,9 @@ final class AppModel: ObservableObject {
                         self.provider = status.provider == "deepseek" ? "deepseek" : "openai"
                         self.model = (self.choices[self.provider] ?? []).contains(status.model) ? status.model : self.choices[self.provider]?.first ?? ""
                         self.effort = status.effort
-                        self.normalizeTarget()
                         self.loaded = true
                     }
+                    self.normalizeTarget()
                     if let message = message {self.notice = message}
                     else if command == "startup" {self.notice = "已读取配置和会话索引；启动不扫描正文。写入前会完整检查并备份。"}
                     self.busy = false

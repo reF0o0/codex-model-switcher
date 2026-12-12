@@ -26,11 +26,30 @@ class ManagedConnection(sqlite3.Connection):
 
 MANAGED = ('model_provider', 'model', 'model_reasoning_effort', 'model_catalog_json',
            'preferred_auth_method', 'forced_login_method', 'disable_response_storage')
-MODELS = {'openai': ['gpt-6.2-sol','gpt-6.2-astra','gpt-6.1-terra','gpt-6.1-sol',
+MODELS = {'openai': ['gpt-6.2-sol','gpt-6.3-astra','gpt-6.2-astra','gpt-6.1-terra','gpt-6.1-sol',
                      'gpt-6-astra','gpt-6-sol','gpt-6-luna','gpt-5.6-sol','gpt-5.6-terra','gpt-5.6-luna'],
           'deepseek': ['deepseek-flash','deepseek-v4-pro']}
 SECRET_LINE = re.compile(r'^\s*(experimental_bearer_token|api_key)\s*=')
 SEARCH_MODES = ('live','cached','indexed','disabled')
+CATALOG_FILES = {'openai': 'models_cache.json', 'deepseek': 'models.json'}
+
+
+def valid_identifier(value):
+    return isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*', value) is not None
+
+
+def reasoning_choices(row, fallback):
+    levels = row.get('supported_reasoning_levels')
+    efforts = []
+    if isinstance(levels, list):
+        for level in levels:
+            effort = level.get('effort') if isinstance(level, dict) else level
+            if valid_identifier(effort) and effort not in efforts:
+                efforts.append(effort)
+    if efforts:
+        return efforts
+    default = row.get('default_reasoning_level')
+    return [default] if valid_identifier(default) else fallback
 
 
 def native_search_supported(provider,model):
@@ -406,37 +425,41 @@ class Switcher:
                 else:current.pop(key,None)
         return ready,(json.dumps(catalog,ensure_ascii=False,indent=2)+'\n').encode() if current!=before else None
 
+    def provider_options(self, provider, *, require_catalog=False):
+        path = self.home / CATALOG_FILES[provider]
+        fallback = ['low', 'medium', 'high'] if provider == 'openai' else ['low', 'high']
+        try:
+            rows = None if path.is_symlink() else json.loads(path.read_text())['models']
+        except (OSError, ValueError, KeyError, TypeError):
+            rows = None
+
+        # The account catalog sets visibility and order, even when every model is hidden.
+        visible = {}
+        has_catalog = False
+        if not isinstance(rows, list):
+            rows = []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            slug = row.get('slug')
+            if not valid_identifier(slug):
+                continue
+            model_provider = 'deepseek' if slug.startswith('deepseek-') else 'openai'
+            if provider != model_provider:
+                continue
+            has_catalog = True
+            if row.get('visibility', 'list') != 'list' or slug in visible:
+                continue
+            defaults = fallback if slug in MODELS[provider] else ['high']
+            visible[slug] = {'slug': slug, 'efforts': reasoning_choices(row, defaults)}
+        if has_catalog:
+            return list(visible.values())
+        if require_catalog:
+            raise ValueError('未找到可用的 DeepSeek 模型目录 models.json')
+        return [{'slug': slug, 'efforts': fallback} for slug in MODELS[provider]]
+
     def model_options(self):
-        result={provider:[{'slug':slug,'efforts':['low','medium','high'] if provider=='openai' else ['low','high']}
-                          for slug in slugs] for provider,slugs in MODELS.items()}
-        allowed={'low','medium','high','xhigh','max','ultra'}
-        for provider,name,prefix in [('openai','models_cache.json','gpt-'),('deepseek','models.json','deepseek-')]:
-            try:
-                path=self.home/name
-                if path.is_symlink():continue
-                models=json.loads(path.read_text())['models']
-                if not isinstance(models,list):continue
-                cached=[]
-                catalog_valid=False
-                for row in models:
-                    if not isinstance(row,dict):continue
-                    slug=row.get('slug')
-                    if not isinstance(slug,str) or not slug.startswith(prefix) or not re.fullmatch(r'[A-Za-z0-9._-]+',slug):continue
-                    catalog_valid=True
-                    if row.get('visibility','list')!='list':continue
-                    if any(m['slug']==slug for m in cached):continue
-                    levels=row.get('supported_reasoning_levels',[])
-                    efforts=[v.get('effort') for v in levels if isinstance(v,dict) and v.get('effort') in allowed] if isinstance(levels,list) else []
-                    previous=next((m for m in result[provider] if m['slug']==slug),None)
-                    entry={'slug':slug,'efforts':list(dict.fromkeys(efforts)) or (previous['efforts'] if previous else ['high'])}
-                    cached.append(entry)
-                    if provider!='openai':
-                        result[provider]=[entry if m['slug']==slug else m for m in result[provider]] if previous else result[provider]+[entry]
-                # The account cache owns GPT availability and order. Fallbacks
-                # apply only when it is unavailable, not alongside live entries.
-                if provider=='openai' and catalog_valid:result[provider]=cached
-            except (OSError,ValueError,KeyError,TypeError):continue
-        return result
+        return {provider: self.provider_options(provider) for provider in CATALOG_FILES}
 
     def pending_journal(self, recovery=False):
         if not self.pending.exists():return {}
@@ -957,7 +980,10 @@ class Switcher:
         sync_directory(self.data)
 
     def _prepare_switch(self,provider,model,effort='high',days=30):
-        option=next((m for m in self.model_options().get(provider,[]) if m['slug']==model),None)
+        if provider not in CATALOG_FILES:
+            raise ValueError('服务商与模型不匹配')
+        options = self.provider_options(provider, require_catalog=provider == 'deepseek')
+        option = next((m for m in options if m['slug'] == model), None)
         if option is None:raise ValueError('服务商与模型不匹配')
         if effort not in option['efforts']:raise ValueError('推理强度无效：当前模型不支持 '+str(effort))
         if type(days) is not int or not 1<=days<=365:raise ValueError('会话范围必须是 1–365 天')
@@ -987,8 +1013,6 @@ class Switcher:
             if not (configured_key(p) or (p.get('env_key') and os.environ.get(p['env_key']))):
                 raise ValueError('DeepSeek API key 未配置，请在密钥设置中保存')
             catalog=self.home/'models.json'
-            if not catalog.is_file() or not set(MODELS['deepseek']) <= {m['slug'] for m in json.loads(catalog.read_text())['models']}:
-                raise ValueError('未找到可用的 DeepSeek 模型目录 models.json')
             values.update(model_catalog_json=str(catalog),disable_response_storage=True)
             text=provider_auth_config(text)
         text=rewrite_config(text,values)
@@ -1227,7 +1251,8 @@ class Switcher:
             _,profile=profile_config(cfg)
             if profile:raise ValueError('当前 profile 覆盖了设置，请先取消或修改该配置档')
             model=cfg.get('model')
-            if model not in MODELS['deepseek']:raise ValueError('当前 DeepSeek 模型配置不匹配，已停止修复')
+            if not any(item['slug'] == model for item in self.provider_options('deepseek')):
+                raise ValueError('当前 DeepSeek 模型配置不匹配，已停止修复')
             provider=cfg.get('model_provider')
             effort=cfg.get('model_reasoning_effort','high')
             selected=[r for r in self.routes() if r['model_provider'] in migration_providers(cfg)

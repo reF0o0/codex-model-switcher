@@ -118,6 +118,37 @@ struct RecoveryModelChecks {
                     "default-only switch failed through UI and CLI")
         try require(app.snapshot!.threads.map(\.model_provider) == originalProviders,
                     "default-only operation changed historical providers")
+        let catalog = home.appendingPathComponent("models_cache.json")
+        let nextCatalog = """
+        {"models":[
+            {"slug":"gpt-6.3-astra","supported_reasoning_levels":[{"effort":"high"},{"effort":"persistent"}]},
+            {"slug":"o-next","supported_reasoning_levels":[{"effort":"adaptive_v2"}]}
+        ]}
+        """
+        try nextCatalog.write(to:catalog, atomically:true, encoding:.utf8)
+        app.confirmSwitch = false
+        app.refreshCatalogIfNeeded(in:home)
+        try wait {!app.refreshInFlight}
+        try require(app.model == "gpt-6.3-astra" && app.effortChoices == ["high","persistent"],
+                    "new catalog must replace the removed target and expose Persistent")
+        app.refreshCatalogIfNeeded(in:home)
+        try require(!app.refreshInFlight, "unchanged catalog should not start another backend")
+        app.effort = "persistent"
+        app.prepareSwitch(); try wait {!app.preparingSwitch}
+        try require(app.switchPreview?.effort == "persistent", "preview dropped Persistent")
+        app.performPreparedSwitch(); try wait {!app.busy}
+        try require(app.error == nil && app.live?.effort == "persistent" && app.live?.model == "gpt-6.3-astra",
+                    "default-only Persistent switch failed")
+        app.model = "o-next"
+        app.normalizeTarget()
+        try require(app.effort == "adaptive_v2", "new model must select its own supported mode")
+        try nextCatalog.replacingOccurrences(of:"adaptive_v2",with:"next-mode")
+            .write(to:catalog, atomically:true, encoding:.utf8)
+        app.confirmSwitch = false
+        app.refreshCatalogIfNeeded(in:home)
+        try wait {!app.refreshInFlight}
+        try require(app.model == "o-next" && app.effort == "next-mode", "mode changes must refresh in place")
+        print("Persistent and automatic catalog refresh checks: PASS")
         print("Fast startup and default-only preview checks: PASS")
         print("Model catalog and lightweight refresh AppModel checks: PASS")
         print("Search AppModel checks: PASS (GPT/Pro defaults, toggles, CLI refresh, client guard, independent preferences, Flash limitation)")

@@ -1,4 +1,5 @@
 import json
+import tomllib
 
 from test_switcher import CodexHomeFixture
 
@@ -6,6 +7,50 @@ from test_switcher import CodexHomeFixture
 class ModelCatalogTests(CodexHomeFixture):
     def cache(self, rows):
         (self.home/'models_cache.json').write_text(json.dumps({'models': rows}))
+
+    def test_persistent_is_model_specific_and_round_trips(self):
+        self.cache([
+            {'slug': 'gpt-6.3-astra', 'supported_reasoning_levels': [
+                {'effort': 'high'}, {'effort': 'persistent'}]},
+            {'slug': 'gpt-6.2-sol', 'supported_reasoning_levels': [{'effort': 'high'}]},
+        ])
+        with self.assertRaises(ValueError):
+            self.app.switch('openai', 'gpt-6.2-sol', 'persistent')
+        self.assertEqual(self.app.store.list(), [])
+        preview = self.app.preview_switch('openai', 'gpt-6.3-astra', 'persistent')
+        self.assertEqual(preview['effort'], 'persistent')
+        self.app.switch('openai', 'gpt-6.2-sol', 'high')
+        original = self.app.routes()
+        result = self.app.switch('openai', 'gpt-6.3-astra', 'persistent')
+        self.assertEqual(tomllib.loads(self.app.config.read_text())['model_reasoning_effort'], 'persistent')
+        self.assertEqual({r['reasoning_effort'] for r in self.app.routes()}, {'persistent'})
+        self.app.restore(result['backup_id'])
+        self.assertEqual(self.app.routes(), original)
+
+    def test_future_models_and_efforts_follow_catalog_changes(self):
+        self.cache([{'slug': 'o-next', 'visibility': 'list', 'supported_reasoning_levels': [
+            {'effort': 'adaptive_v2'}, {'effort': 'deep-mode'}, {'effort': 'adaptive_v2'},
+            {'effort': []}, {'effort': 'bad\nvalue'}, None]},
+            {'slug': 'deepseek-flash'}, {'slug': 'bad name'}, {'slug': 'hidden', 'visibility': 'hide'}])
+        self.assertEqual(self.app.model_options()['openai'], [
+            {'slug': 'o-next', 'efforts': ['adaptive_v2', 'deep-mode']}])
+        self.app.preview_switch('openai', 'o-next', 'adaptive_v2', migrate=False)
+        self.cache([{'slug': 'o-next', 'default_reasoning_level': 'balanced'}])
+        with self.assertRaises(ValueError):
+            self.app.switch('openai', 'o-next', 'adaptive_v2', migrate=False)
+        self.assertEqual(self.app.store.list(), [])
+        self.app.switch('openai', 'o-next', 'balanced', migrate=False)
+        self.assertEqual(self.app.runtime_status()['effort'], 'balanced')
+
+    def test_deepseek_catalog_can_replace_old_models(self):
+        (self.home/'models.json').write_text(json.dumps({'models': [
+            {'slug': 'deepseek-next', 'supported_reasoning_levels': [{'effort': 'adaptive'}]},
+            {'slug': 'deepseek-flash', 'visibility': 'hide'}, {'slug': 'gpt-6.3-astra'}]}))
+        self.assertEqual(self.app.model_options()['deepseek'], [
+            {'slug': 'deepseek-next', 'efforts': ['adaptive']}])
+        self.app.switch('deepseek', 'deepseek-next', 'adaptive', migrate=False)
+        self.assertEqual(self.app.runtime_status()['model'], 'deepseek-next')
+        self.app.repair_deepseek()
 
     def test_gpt_choices_follow_visible_cache_order_without_stale_defaults(self):
         self.cache([

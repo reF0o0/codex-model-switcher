@@ -67,6 +67,14 @@ if [[ -d "$task_app" ]]; then
 fi
 /usr/bin/ditto --norsrc --noextattr "$task_build_app" "$task_app"
 /usr/bin/ditto -c -k --norsrc --noextattr --keepParent "$task_build_app" "$task_zip"
+if (( ! task_dev )); then
+  task_asset="Codex-Model-Switcher-v${task_version}.zip"
+  /bin/cp "$task_zip" "$task_root/dist/$task_asset"
+  (
+    cd "$task_root/dist"
+    /usr/bin/shasum -a 256 "$task_asset" > "$task_asset.sha256"
+  )
+fi
 /usr/bin/xattr -cr "$task_app"
 /usr/bin/codesign --verify --deep "$task_app"
 # The recursive cleanup target is only the validated directory from mktemp above.

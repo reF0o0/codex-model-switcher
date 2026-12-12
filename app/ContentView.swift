@@ -49,6 +49,7 @@ struct TermsView: View {
 
 struct ContentView: View {
     @StateObject private var app: AppModel
+    @Environment(\.scenePhase) private var scenePhase
     init(model:AppModel = AppModel()) {_app = StateObject(wrappedValue:model)}
     @AppStorage("terms-accepted-v1") private var termsAccepted = false
     var filtered: [ThreadRow] {
@@ -66,9 +67,11 @@ struct ContentView: View {
                     .help("跟随当前配置中的服务商；下方选择的是下一次切换目标。运行中的客户端可能仍使用启动时配置。")
                 VStack(alignment:.leading,spacing:4) {
                     Text("Codex 模型切换器").font(.title2.bold())
-                    Text("GPT · DeepSeek · 同一份历史").foregroundStyle(.secondary)
+                    Text("v\(AppModel.appVersion) · GPT · DeepSeek").foregroundStyle(.secondary)
                 }
                 Spacer()
+                Button(app.updateState.buttonTitle,systemImage:"arrow.down.circle") { app.openUpdates() }
+                    .disabled(!app.canOpenUpdates)
                 Button("刷新",systemImage:"arrow.clockwise") {app.run("status")}
             }
             if let status = app.snapshot {
@@ -165,6 +168,8 @@ struct ContentView: View {
                     .disabled(app.busy)
             }
         }
+        .focusedSceneObject(app)
+        .sheet(isPresented:$app.showUpdates) { SoftwareUpdateView(app:app) }
         .sheet(item:$app.diagnostic) {diagnosis in
             VStack(alignment:.leading,spacing:14) {
                 Text(diagnosis.title.isEmpty ? "会话诊断" : diagnosis.title).font(.title2).lineLimit(2)
@@ -213,7 +218,23 @@ struct ContentView: View {
                 }
             }
         }
-        .onAppear {if app.isPreview {PreviewDriver.start(app)} else if termsAccepted {app.run("startup")}}
+        .onAppear {
+            if app.isPreview { PreviewDriver.start(app) }
+            else if termsAccepted {
+                app.run("startup")
+                app.checkForUpdatesOnLaunch()
+            }
+        }
+        .task(id: scenePhase) {
+            guard scenePhase == .active, !app.isPreview else { return }
+            let directory = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex")
+            app.refreshCatalogIfNeeded(in: directory, force: true)
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(3)) }
+                catch { return }
+                app.refreshCatalogIfNeeded(in: directory)
+            }
+        }
         .onChange(of:termsAccepted) {_,accepted in
             if accepted && !app.loaded {app.run("startup")}
         }
@@ -321,23 +342,40 @@ struct ContentView: View {
                 }
 
                 if let checked = app.live?.checked_at {
-                    Text("配置读取于 \(Date(timeIntervalSince1970:checked).formatted(date:.abbreviated,time:.standard))；外部更改后请刷新状态。")
+                    Text("配置读取于 \(Date(timeIntervalSince1970:checked).formatted(date:.abbreviated,time:.standard))。模型和推理模式跟随本机目录自动更新。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Text("切换目标").font(.headline)
-                Picker("服务商",selection:$app.provider) {
+                Picker("服务商",selection:Binding(get: { app.provider }, set: { provider in
+                    app.provider = provider
+                    app.model = app.choices[provider]?.first ?? ""
+                    app.effort = "high"
+                    app.normalizeTarget()
+                })) {
                     Text("GPT · ChatGPT 额度").tag("openai")
                     Text("DeepSeek · API 额度").tag("deepseek")
                 }.pickerStyle(.segmented)
-                .onChange(of:app.provider) {_,new in app.model=app.choices[new]?.first ?? "";app.effort="high";app.normalizeTarget()}
-                HStack(spacing:20) {
-                    Picker("模型",selection:$app.model) {
-                        ForEach(app.choices[app.provider] ?? [],id:\.self) {Text($0).tag($0)}
+                if let models = app.choices[app.provider], !models.isEmpty {
+                    HStack(spacing:20) {
+                        Picker("模型",selection:Binding(get: { app.model }, set: { model in
+                            app.model = model
+                            app.normalizeTarget()
+                        })) {
+                            ForEach(models,id:\.self) {Text($0).tag($0)}
+                        }
+                        Picker("推理",selection:$app.effort) {
+                            ForEach(app.effortChoices,id:\.self) { level in
+                                Text(level == "persistent" ? "∞ Persistent" : level.capitalized).tag(level)
+                            }
+                        }.frame(width:210)
                     }
-                    .onChange(of:app.model) {_,_ in app.normalizeTarget()}
-                    Picker("推理",selection:$app.effort) {
-                        ForEach(app.effortChoices,id:\.self) {Text($0.capitalized).tag($0)}
-                    }.frame(width:160)
+                    if app.effort == "persistent" {
+                        Text("持久模式会持续执行多步任务，可能更快用完额度。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                } else {
+                    Text("当前目录没有可选模型。请在 Codex 更新模型列表后重试。")
+                        .foregroundStyle(.secondary)
                 }
                 if !app.defaultOnly {
                 HStack(spacing:12) {
@@ -368,7 +406,7 @@ struct ContentView: View {
                     .toggleStyle(.checkbox)
                 Button(app.switchTitle,systemImage:"arrow.triangle.swap") {app.prepareSwitch()}
                     .buttonStyle(.borderedProminent).controlSize(.large)
-                    .disabled(!app.canWrite || app.preparingSwitch)
+                    .disabled(!app.canWrite || app.refreshInFlight || !app.effortChoices.contains(app.effort))
 
                 if app.defaultOnly {
                     Text("仅影响默认配置；旧会话保留原路由，接续时可能沿用原模型。")
